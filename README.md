@@ -15,10 +15,13 @@
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
-│   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
+│   ├── app/routers/resource.py  通用查询/导出/登记/动作接口 + 存储迁移回执接口
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
-│   ├── app/services/base.py     共享服务骨架
-│   └── app/store.py          内存数据仓库与示例数据
+│   ├── app/services/base.py     共享服务骨架（幂等办理 + CAS 并发控制）
+│   ├── app/persistence/      内存仓库 / SQLite 可重启仓库 / 迁移编排 / 数据指纹
+│   ├── app/store.py          可切换后端的数据仓库门面
+│   ├── scripts/              C-12 切换演练与 HTTP 冒烟脚本
+│   └── tests/                既有跨模块测试 + 持久化迁移测试
 ├── .gitignore
 └── docker-compose.yml
 ```
@@ -77,3 +80,50 @@ npm run dev
 - 每个模块在 `backend/app/services/<模块>.py` 中维护领域逻辑。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 可重启存储与保养迁移回执
+
+保养记录默认仍跑在进程内内存账；需要可重启、可回滚的部署时，可在线切换到 SQLite，
+数据访问层（`app/persistence/`）对领域服务透明，原保养单号与设备编号关系在迁移前后保持一致。
+
+### 存储后端
+
+- `MemoryRepository`：进程内内存账（默认），与改造前行为一致。
+- `SqliteRepository`：WAL 模式的磁盘账，进程重启后数据仍在；动作办理与跨模块联动在同一事务提交。
+- 两类仓库实现同一 `Repository` 协议，`app/store.py` 门面负责运行期切换。
+
+### 办理回执与并发控制
+
+- 每次动作办理写一条 `action_ledger`，带幂等 `request_id`、受理账本号、前后状态与下游联动。
+- 首响应丢失后用**同一个 request_id 重试**，只回放首次受理回执，不产生第二次签字。
+- 同一张单的并发写入用乐观并发控制（CAS）：进入办理前捕获状态，事务内重读若已被改写则冲突回滚，
+  保证「班组确认保养」与「校准员标记过期」同时到达时只有一次落账，冲突方拿到带当前状态的回执。
+- 已确认（办结）的保养单不会被校准过期联动覆盖；待处理过期仍从对应设备继续办理。
+
+### 部署上线 / 回滚
+
+```bash
+cd backend
+# 上线：内存账 -> SQLite，自动核对整库指纹与保养单号/设备关系，输出迁移回执
+.venv/bin/python -m app.cli migrate --db var/ops.db
+# 查看当前后端与历次回执
+.venv/bin/python -m app.cli status
+# 回滚：SQLite -> 内存账，保留切换后已确认保养结果与校准待办处理记录
+.venv/bin/python -m app.cli rollback --reason "发布回滚"
+```
+
+也可通过 HTTP 接口办理：`POST /api/storage/migrate`、`POST /api/storage/rollback`、
+`GET /api/storage/receipts`、`GET /api/storage/verify/{module}/{entry_id}`。
+设置环境变量 `APP_SQLITE_PATH=var/ops.db` 后启动，进程会自动恢复到该 SQLite 账；
+`APP_DATA_DIR` 可改迁移快照与回执 JSON 的输出目录（默认 `backend/var/`，已在 `.gitignore` 忽略）。
+
+### C-12 切换演练
+
+```bash
+cd backend
+.venv/bin/python scripts/c12_switch_drill.py   # 全链路：迁移→并发双写→重启回放→核对→回滚
+.venv/bin/python scripts/http_smoke.py         # 需先起服务，验证全部 HTTP 接口
+```
+
+演练会给设备 C-12 准备一张待确认保养单和一张待确认校准单，覆盖迁移指纹核对、
+切换瞬间两个写入、首个响应丢失后重启查两边办理回执、设备待办续办与回滚留痕。

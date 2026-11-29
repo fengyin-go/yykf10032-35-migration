@@ -88,6 +88,10 @@ desktop.ini
 *.pid
 *.seed
 
+# 可重启存储的运行期目录：SQLite 数据库、迁移快照与回执 JSON
+backend/var/
+var/
+
 # BEGIN LOCAL BUILD EXCLUSIONS
 **/.git/**
 **/.hg/**

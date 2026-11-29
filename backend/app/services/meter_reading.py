@@ -17,10 +17,12 @@ class MeterReadingService(BaseModuleService):
     ACTION_RULES = {"审核抄表": "已审核", "退回重抄": "草稿", "存档记录": "已存档"}
     NEGATIVE_ACTIONS = ["退回重抄"]
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        entry, message = super().run_action(entry_id, action)
-        if entry is not None and action == "审核抄表":
-            downstream = run_all_flows_for_module(self.MODULE, entry)
-            if downstream:
-                message += f"，已联动触发{len(downstream)}条跨模块数据流"
-        return entry, message
+    def _after_commit(
+        self, entry_id: int, action: str, receipt: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        if action != "审核抄表":
+            return []
+        entry = self.get_entry(entry_id)
+        if entry is None:
+            return []
+        return run_all_flows_for_module(self.MODULE, entry, receipt.get("request_id"))

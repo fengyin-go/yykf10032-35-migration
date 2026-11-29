@@ -17,10 +17,12 @@ class RepairOrderService(BaseModuleService):
     ACTION_RULES = {"接单维修": "维修中", "申请配件": "待接单", "完工汇报": "已完工"}
     NEGATIVE_ACTIONS = ["申请配件"]
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        entry, message = super().run_action(entry_id, action)
-        if entry is not None and action == "完工汇报":
-            downstream = run_all_flows_for_module(self.MODULE, entry)
-            if downstream:
-                message += f"，已联动触发{len(downstream)}条跨模块数据流"
-        return entry, message
+    def _after_commit(
+        self, entry_id: int, action: str, receipt: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        if action != "完工汇报":
+            return []
+        entry = self.get_entry(entry_id)
+        if entry is None:
+            return []
+        return run_all_flows_for_module(self.MODULE, entry, receipt.get("request_id"))

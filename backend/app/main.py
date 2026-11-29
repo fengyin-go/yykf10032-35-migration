@@ -2,17 +2,23 @@
 
 启动：uvicorn app.main:app --host 127.0.0.1 --port 8000
 健康检查：GET /api/health
+可重启存储：设置环境变量 APP_SQLITE_PATH 指向已迁移的数据库，重启即恢复 SQLite 账。
 """
 from __future__ import annotations
+
+import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
+from app.persistence.migration import bootstrap_sqlite
 from app.routers import ROUTERS
 from app.store import store
 
-app = FastAPI(title="设备运维协作台", version="1.0.0")
+logger = logging.getLogger("uvicorn.error")
+
+app = FastAPI(title="设备运维协作台", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,10 +28,31 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.on_event("startup")
+def _restore_durable_store() -> None:
+    """进程重启后，若指定了已迁移的 SQLite 库，则自动接管为活动账。"""
+    if settings.sqlite_path:
+        receipt = bootstrap_sqlite(store, settings.sqlite_path)
+        if receipt is not None:
+            logger.info(
+                "已恢复可重启 SQLite 账：%s（迁移回执 %s）",
+                settings.sqlite_path,
+                receipt.get("migration_id"),
+            )
+        else:
+            logger.warning("APP_SQLITE_PATH=%s 不存在或无迁移回执，继续使用内存账", settings.sqlite_path)
+
+
 @app.get("/api/health")
 def health() -> dict[str, object]:
-    """健康检查：确认服务已经监听、示例数据已经就绪。"""
-    return {"ok": True, "app": settings.app_name, "modules": len(store.module_names())}
+    """健康检查：确认服务已经监听、数据已经就绪，并报告当前存储后端。"""
+    return {
+        "ok": True,
+        "app": settings.app_name,
+        "modules": len(store.module_names()),
+        "backend": store.backend,
+    }
 
 
 @app.get("/api/overview")
@@ -34,7 +61,7 @@ def overview() -> dict[str, object]:
     return store.overview()
 
 
-# 资源路由含 /api/{module}，必须放在 health / overview 之后注册，
+# 资源路由含 /api/{module}，必须放在 health / overview 与固定存储路由之后注册，
 # 否则固定路径会被动态路径抢先匹配。
 for module in ROUTERS:
     app.include_router(module.router)

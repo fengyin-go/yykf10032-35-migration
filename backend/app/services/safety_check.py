@@ -17,10 +17,12 @@ class SafetyCheckService(BaseModuleService):
     ACTION_RULES = {"确认隐患": "已确认", "下达整改": "待确认", "验收整改": "已消除"}
     NEGATIVE_ACTIONS = ["下达整改"]
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        entry, message = super().run_action(entry_id, action)
-        if entry is not None and action == "确认隐患":
-            downstream = run_all_flows_for_module(self.MODULE, entry)
-            if downstream:
-                message += f"，已联动触发{len(downstream)}条跨模块数据流"
-        return entry, message
+    def _after_commit(
+        self, entry_id: int, action: str, receipt: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        if action != "确认隐患":
+            return []
+        entry = self.get_entry(entry_id)
+        if entry is None:
+            return []
+        return run_all_flows_for_module(self.MODULE, entry, receipt.get("request_id"))

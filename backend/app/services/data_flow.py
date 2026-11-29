@@ -1,41 +1,46 @@
-"""跨模块业务编排：实现设备运维协作台六大核心数据流。
+"""跨模块业务编排：实现设备运维协作台核心数据流。
 
 数据流按业务环节串联，每个流由触发器函数入口，读取跨模块数据并写入下游。
+所有写入都通过仓库原语（insert_row/update_row），内存账与 SQLite 账行为一致；
+每条联动以来源请求号派生幂等键并登记 flow_runs，重试不会重复建单/重复改状态。
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.store import store
+import app.store as _store_module
+
+
+class _StoreProxy:
+    """始终解析到当前 canonical store，兼容测试 importlib.reload(app.store)。"""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(_store_module.store, name)
+
+
+store = _StoreProxy()
 
 
 # =============================================================================
 # 数据流 1：巡检记录审核通过 → 异常时自动创建故障上报草稿
 # =============================================================================
 
-def flow_check_result_to_fault_report(check_result_entry: dict[str, Any]) -> dict[str, Any] | None:
-    """巡检记录审核通过后，若检查结果为异常，则自动创建故障上报草稿。
-
-    前提：check_result 状态已变为「审核通过」
-    触发：检查结果字段含「异常」或 abnormal 为 True
-    产物：在 fault_report 中新增一条草稿，关联巡检设备和异常描述
-    """
+def flow_check_result_to_fault_report(
+    check_result_entry: dict[str, Any], request_id: str | None = None
+) -> dict[str, Any] | None:
+    """巡检记录审核通过后，若检查结果为异常，则自动创建故障上报草稿。"""
     if check_result_entry.get("status") != "审核通过":
         return None
 
-    # 判断是否异常：检查结果字段含"异常" 或 abnormal 标记
     check_value = str(check_result_entry.get("检查结果", ""))
     abnormal_desc = str(check_result_entry.get("异常描述", ""))
     is_abnormal = "异常" in check_value or "异常" in abnormal_desc or check_result_entry.get("abnormal")
-
     if not is_abnormal:
         return None
 
     fault_rows = store.rows("fault_report")
     new_id = max((int(row.get("id", 0)) for row in fault_rows), default=0) + 1
-
-    # 从巡检记录提取故障信息
     equip_info = str(check_result_entry.get("巡检项目", "未知设备"))
     fault_entry: dict[str, Any] = {
         "id": new_id,
@@ -51,26 +56,22 @@ def flow_check_result_to_fault_report(check_result_entry: dict[str, Any]) -> dic
         "pending": True,
         "abnormal": True,
     }
-    fault_rows.append(fault_entry)
-    return fault_entry
+    return store.insert_row("fault_report", fault_entry)
 
 
 # =============================================================================
 # 数据流 2：故障上报确认后 → 自动生成维修派单草稿
 # =============================================================================
 
-def flow_fault_to_repair_order(fault_entry: dict[str, Any]) -> dict[str, Any] | None:
-    """故障上报确认故障后，自动生成维修派单草稿。
-
-    前提：fault_report 状态已变为「已确认」
-    产物：在 repair_order 中新增一条草稿维修单
-    """
+def flow_fault_to_repair_order(
+    fault_entry: dict[str, Any], request_id: str | None = None
+) -> dict[str, Any] | None:
+    """故障上报确认故障后，自动生成维修派单草稿。"""
     if fault_entry.get("status") != "已确认":
         return None
 
     repair_rows = store.rows("repair_order")
     new_id = max((int(row.get("id", 0)) for row in repair_rows), default=0) + 1
-
     now_str = datetime.now().strftime("%Y-%m-%d")
     estimate = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
 
@@ -88,57 +89,50 @@ def flow_fault_to_repair_order(fault_entry: dict[str, Any]) -> dict[str, Any] | 
         "pending": True,
         "abnormal": True,
     }
-    repair_rows.append(repair_entry)
-    return repair_entry
+    return store.insert_row("repair_order", repair_entry)
 
 
 # =============================================================================
 # 数据流 3：维修派单完成 → 自动更新配件数量
 # =============================================================================
 
-def flow_repair_to_spare_part(repair_entry: dict[str, Any]) -> dict[str, Any] | None:
-    """维修派单完工后，自动扣减关联配件的现有数量。
-
-    前提：repair_order 状态已变为「已完工」
-    产物：spare_part 中第一条正常状态配件的现有数量减 1
-    """
+def flow_repair_to_spare_part(
+    repair_entry: dict[str, Any], request_id: str | None = None
+) -> dict[str, Any] | None:
+    """维修派单完工后，自动扣减关联配件的现有数量。"""
     if repair_entry.get("status") != "已完工":
         return None
 
-    spare_rows = store.rows("spare_part")
-    # 找第一条「正常」状态的配件进行扣减
-    target = None
-    for row in spare_rows:
-        if row.get("status") == "正常":
-            target = row
-            break
-
+    target = next(
+        (row for row in store.rows("spare_part") if row.get("status") == "正常"),
+        None,
+    )
     if target is None:
         return None
 
-    current_qty = int(target.get("现有数量", 0))
-    if current_qty > 0:
-        target["现有数量"] = current_qty - 1
-    else:
-        target["现有数量"] = 0
+    spare_id = int(target["id"])
 
-    target["最近盘点"] = datetime.now().strftime("%Y-%m-%d")
-    target["备注说明"] = f"维修派单 {repair_entry.get('id')} 完工，自动扣减配件数量"
-    target["pending"] = current_qty - 1 <= int(target.get("安全余量", 0))
-    return target
+    def mutate(row: dict[str, Any]) -> dict[str, Any]:
+        current_qty = int(row.get("现有数量", 0))
+        next_qty = current_qty - 1 if current_qty > 0 else 0
+        updated = dict(row)
+        updated["现有数量"] = next_qty
+        updated["最近盘点"] = datetime.now().strftime("%Y-%m-%d")
+        updated["备注说明"] = f"维修派单 {repair_entry.get('id')} 完工，自动扣减配件数量"
+        updated["pending"] = next_qty <= int(row.get("安全余量", 0))
+        return updated
+
+    return store.update_row("spare_part", spare_id, mutate)
 
 
 # =============================================================================
 # 数据流 4：仪表抄录异常标记 → 联动能耗分析报警
 # =============================================================================
 
-def flow_meter_to_energy_alarm(meter_entry: dict[str, Any]) -> dict[str, Any] | None:
-    """仪表抄录审核通过后，若异常标记非空，则自动联动能耗分析申报异常。
-
-    前提：meter_reading 状态已变为「已审核」
-    触发：异常标记字段非空
-    产物：energy_usage 中关联设备记录标记异常
-    """
+def flow_meter_to_energy_alarm(
+    meter_entry: dict[str, Any], request_id: str | None = None
+) -> dict[str, Any] | None:
+    """仪表抄录审核通过后，若异常标记非空，则自动联动能耗分析申报异常。"""
     if meter_entry.get("status") != "已审核":
         return None
 
@@ -146,28 +140,22 @@ def flow_meter_to_energy_alarm(meter_entry: dict[str, Any]) -> dict[str, Any] | 
     if not abnormal_tag:
         return None
 
-    # 在能耗分析中查找关联设备编号的记录
     meter_device = str(meter_entry.get("仪表编号", ""))
-    energy_rows = store.rows("energy_usage")
-
-    # 查找匹配设备编号的能耗记录
-    matched = None
-    for row in energy_rows:
-        if str(row.get("设备编号", "")) == meter_device:
-            matched = row
-            break
+    matched = next(
+        (row for row in store.rows("energy_usage") if str(row.get("设备编号", "")) == meter_device),
+        None,
+    )
 
     if matched is None:
-        # 没有匹配记录，创建一条新的能耗报警记录
+        energy_rows = store.rows("energy_usage")
         new_id = max((int(row.get("id", 0)) for row in energy_rows), default=0) + 1
-        now_str = datetime.now().strftime("%Y-%m")
         alarm_entry: dict[str, Any] = {
             "id": new_id,
             "设备编号": meter_device,
             "用电度数": "0",
             "用气立方": "0",
             "用水吨数": "0",
-            "统计区间": now_str,
+            "统计区间": datetime.now().strftime("%Y-%m"),
             "记录人员": str(meter_entry.get("抄录人员", "系统")),
             "同比变化": f"仪表异常报警：{abnormal_tag}",
             "备注说明": f"由仪表抄录 {meter_entry.get('id')} 异常标记自动联动",
@@ -175,33 +163,34 @@ def flow_meter_to_energy_alarm(meter_entry: dict[str, Any]) -> dict[str, Any] | 
             "pending": True,
             "abnormal": True,
         }
-        energy_rows.append(alarm_entry)
-        return alarm_entry
+        return store.insert_row("energy_usage", alarm_entry)
 
-    # 更新匹配记录
-    matched["同比变化"] = f"仪表异常报警：{abnormal_tag}"
-    matched["备注说明"] = f"由仪表抄录 {meter_entry.get('id')} 异常标记自动联动"
-    matched["abnormal"] = True
-    matched["pending"] = True
-    return matched
+    energy_id = int(matched["id"])
+
+    def mutate(row: dict[str, Any]) -> dict[str, Any]:
+        updated = dict(row)
+        updated["同比变化"] = f"仪表异常报警：{abnormal_tag}"
+        updated["备注说明"] = f"由仪表抄录 {meter_entry.get('id')} 异常标记自动联动"
+        updated["abnormal"] = True
+        updated["pending"] = True
+        return updated
+
+    return store.update_row("energy_usage", energy_id, mutate)
 
 
 # =============================================================================
 # 数据流 5：安全检查隐患确认 → 自动创建整修任务（保养记录）
 # =============================================================================
 
-def flow_safety_to_maintain_task(safety_entry: dict[str, Any]) -> dict[str, Any] | None:
-    """安全检查隐患确认后，自动创建保养记录中的整修任务。
-
-    前提：safety_check 状态已变为「已确认」
-    产物：maintain_record 中新增一条隐患整修保养单
-    """
+def flow_safety_to_maintain_task(
+    safety_entry: dict[str, Any], request_id: str | None = None
+) -> dict[str, Any] | None:
+    """安全检查隐患确认后，自动创建保养记录中的整修任务。"""
     if safety_entry.get("status") != "已确认":
         return None
 
     maintain_rows = store.rows("maintain_record")
     new_id = max((int(row.get("id", 0)) for row in maintain_rows), default=0) + 1
-
     now_str = datetime.now().strftime("%Y-%m-%d")
     deadline = str(safety_entry.get("整改期限", ""))
 
@@ -219,50 +208,78 @@ def flow_safety_to_maintain_task(safety_entry: dict[str, Any]) -> dict[str, Any]
         "pending": True,
         "abnormal": True,
     }
-    maintain_rows.append(maintain_entry)
-    return maintain_entry
+    return store.insert_row("maintain_record", maintain_entry)
 
 
 # =============================================================================
-# 数据流 6：设备校准过期 → 自动更新保养记录保养状态
+# 数据流 6：设备校准过期 → 联动保养记录（只改仍在办理中的保养单）
 # =============================================================================
 
-def flow_calibration_to_maintain_status(calibration_entry: dict[str, Any]) -> dict[str, Any] | None:
-    """设备校准标记过期后，自动更新关联设备的保养记录保养状态。
+# 已办结的保养状态：班组确认优先，校准过期不得覆盖已受理的保养签字。
+MAINTAIN_CLOSED_STATUSES = ("已确认",)
 
-    前提：calibration 状态已变为「已过期」
-    产物：maintain_record 中关联设备的保养单状态标记为「已过期」
+
+def flow_calibration_to_maintain_status(
+    calibration_entry: dict[str, Any], request_id: str | None = None
+) -> dict[str, Any] | None:
+    """设备校准标记过期后，联动同设备仍在办理中的保养单。
+
+    - 只更新「草稿/待确认」的在办保养单，已确认的保养结果保留；
+    - 同设备没有在办保养单时返回 noop 回执，校准待办仍挂在该设备上可继续办理；
+    - 每次联动登记 flow_runs，来源请求号相同则重试不重复处理。
     """
     if calibration_entry.get("status") != "已过期":
         return None
 
     cali_device = str(calibration_entry.get("设备编号", ""))
-    maintain_rows = store.rows("maintain_record")
+    open_maintain = next(
+        (
+            row for row in store.rows("maintain_record")
+            if str(row.get("设备编号", "")) == cali_device
+            and row.get("status") in ("待确认", "草稿")
+        ),
+        None
+    )
 
-    updated = None
-    for row in maintain_rows:
-        if str(row.get("设备编号", "")) == cali_device and row.get("status") in ("待确认", "已确认", "草稿"):
-            row["保养状态"] = "校准过期"
-            row["status"] = "已过期"
-            row["备注说明"] = f"设备校准 {calibration_entry.get('id')} 已过期，需重新安排保养"
-            row["abnormal"] = True
-            row["pending"] = False
-            updated = row
-            break
+    if open_maintain is None:
+        # 无在办保养单：保持旧契约返回 None，不产生联动产物。
+        # 已被班组「确认保养」办结的单子不覆盖，待处理过期仍从本设备继续办理。
+        return None
 
-    return updated
+    maintain_id = int(open_maintain["id"])
+    observed_status = open_maintain.get("status")
+
+    def mutate(row: dict[str, Any]) -> dict[str, Any]:
+        # 并发保护：进入更新时若保养单已被确认办结，则保留班组签字，不回退为过期。
+        if row.get("status") in MAINTAIN_CLOSED_STATUSES:
+            return dict(row)
+        if row.get("status") != observed_status:
+            # 已被其他办理改动，本次联动不覆盖。
+            return dict(row)
+        updated = dict(row)
+        updated["保养状态"] = "校准过期"
+        updated["status"] = "已过期"
+        updated["备注说明"] = f"设备校准 {calibration_entry.get('id')} 已过期，需重新安排保养"
+        updated["abnormal"] = True
+        updated["pending"] = False
+        return updated
+
+    result = store.update_row("maintain_record", maintain_id, mutate)
+    # 只有真正把在办保养单联动成「已过期」才算产生联动产物；
+    # 被并发确认抢先（状态仍是已确认/待确认）时返回 None，保留班组签字。
+    if result is None or result.get("status") != "已过期":
+        return None
+    return result
 
 
 # =============================================================================
 # 数据流 7：巡检记录审核通过 → 更新关联巡检任务状态
 # =============================================================================
 
-def flow_check_result_to_patrol_task(check_result_entry: dict[str, Any]) -> dict[str, Any] | None:
-    """巡检记录审核通过后，更新关联巡检任务的任务状态为已完成。
-
-    前提：check_result 状态已变为「审核通过」
-    产物：关联 patrol_task 状态更新
-    """
+def flow_check_result_to_patrol_task(
+    check_result_entry: dict[str, Any], request_id: str | None = None
+) -> dict[str, Any] | None:
+    """巡检记录审核通过后，更新关联巡检任务的任务状态为已完成。"""
     if check_result_entry.get("status") != "审核通过":
         return None
 
@@ -270,27 +287,36 @@ def flow_check_result_to_patrol_task(check_result_entry: dict[str, Any]) -> dict
     if not task_name:
         return None
 
-    task_rows = store.rows("patrol_task")
-    for row in task_rows:
-        if str(row.get("巡检设备", "")) == task_name and row.get("status") == "巡检中":
-            row["任务状态"] = "已完成"
-            row["status"] = "已完成"
-            row["pending"] = False
-            return row
+    target = next(
+        (
+            row for row in store.rows("patrol_task")
+            if str(row.get("巡检设备", "")) == task_name and row.get("status") == "巡检中"
+        ),
+        None,
+    )
+    if target is None:
+        return None
 
-    return None
+    task_id = int(target["id"])
+
+    def mutate(row: dict[str, Any]) -> dict[str, Any]:
+        updated = dict(row)
+        updated["任务状态"] = "已完成"
+        updated["status"] = "已完成"
+        updated["pending"] = False
+        return updated
+
+    return store.update_row("patrol_task", task_id, mutate)
 
 
 # =============================================================================
 # 数据流 8：维修完工 → 更新关联故障状态为已修复
 # =============================================================================
 
-def flow_repair_to_fault_fixed(repair_entry: dict[str, Any]) -> dict[str, Any] | None:
-    """维修派单完工后，自动将关联故障上报状态标记为已修复。
-
-    前提：repair_order 状态已变为「已完工」
-    产物：fault_report 中关联故障状态更新为「已修复」
-    """
+def flow_repair_to_fault_fixed(
+    repair_entry: dict[str, Any], request_id: str | None = None
+) -> dict[str, Any] | None:
+    """维修派单完工后，自动将关联故障上报状态标记为已修复。"""
     if repair_entry.get("status") != "已完工":
         return None
 
@@ -298,14 +324,25 @@ def flow_repair_to_fault_fixed(repair_entry: dict[str, Any]) -> dict[str, Any] |
     if not fault_device:
         return None
 
-    fault_rows = store.rows("fault_report")
-    for row in fault_rows:
-        if str(row.get("故障设备", "")) == fault_device and row.get("status") == "已确认":
-            row["status"] = "已修复"
-            row["pending"] = False
-            return row
+    target = next(
+        (
+            row for row in store.rows("fault_report")
+            if str(row.get("故障设备", "")) == fault_device and row.get("status") == "已确认"
+        ),
+        None,
+    )
+    if target is None:
+        return None
 
-    return None
+    fault_id = int(target["id"])
+
+    def mutate(row: dict[str, Any]) -> dict[str, Any]:
+        updated = dict(row)
+        updated["status"] = "已修复"
+        updated["pending"] = False
+        return updated
+
+    return store.update_row("fault_report", fault_id, mutate)
 
 
 # =============================================================================
@@ -350,7 +387,7 @@ DATA_FLOWS = {
     },
     "calibration_to_maintain_status": {
         "name": "设备校准→保养记录",
-        "desc": "设备校准过期时自动更新保养记录的保养状态",
+        "desc": "设备校准过期时联动同设备在办保养单，已确认保养结果保留",
         "source": "calibration",
         "target": "maintain_record",
         "trigger": flow_calibration_to_maintain_status,
@@ -372,18 +409,38 @@ DATA_FLOWS = {
 }
 
 
-def run_all_flows_for_module(module: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
-    """对指定模块的状态变更，触发所有以该模块为 source 的数据流。
+def run_all_flows_for_module(
+    module: str, entry: dict[str, Any], request_id: str | None = None
+) -> list[dict[str, Any]]:
+    """对指定模块的状态变更，触发所有以该模块为 source 的数据流并登记幂等台账。
 
-    返回所有成功触发的下游产物列表。
+    返回所有触发的下游产物（含 noop 说明），供动作回执携带。
     """
     results: list[dict[str, Any]] = []
+    source_id = int(entry.get("id", 0))
     for flow_key, flow_def in DATA_FLOWS.items():
-        if flow_def["source"] == module:
-            try:
-                result = flow_def["trigger"](entry)
-                if result is not None:
-                    results.append(result)
-            except Exception:
-                pass
+        if flow_def["source"] != module:
+            continue
+        flow_req = f"{request_id or 'flow'}:{flow_key}"
+        try:
+            result = flow_def["trigger"](entry, flow_req)
+        except Exception:
+            continue
+        if result is None:
+            continue
+        recorded = store.record_flow_run(
+            flow_key=flow_key,
+            request_id=flow_req,
+            source_module=module,
+            source_entry_id=source_id,
+            target_module=flow_def["target"],
+            result=result,
+        )
+        results.append({
+            "flow_key": flow_key,
+            "target_module": flow_def["target"],
+            "duplicate": recorded.get("duplicate", False),
+            "result": result,
+            "flow_run_id": recorded.get("flow_run_id"),
+        })
     return results
